@@ -97,6 +97,17 @@ function response(room, msg, sender, isGroupChat, replier, imageDB, packageName)
   }
 }
 
+// Raw notification hook: passes every notification to main.js
+// (needed because response() misreads group chats on recent KakaoTalk versions)
+function onNotificationPosted(sbn, sm) {
+  if (!MAIN || typeof MAIN.onNotification !== "function") return;
+  try {
+    MAIN.onNotification(sbn);
+  } catch (e) {
+    Log.e("Notification error: " + e);
+  }
+}
+
 // Initial load on compile
 try {
   Log.i("Loaded: " + loadMain());
