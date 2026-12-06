@@ -1,31 +1,54 @@
 // main.js - Plumbing job keyword alert bot (core logic)
 // Hosted on GitHub and loaded by loader.js. Must end by returning a module object.
 // ES5 only (Rhino engine): no arrow functions, no template literals, no let/const.
+//
+// Message flow:
+// - Group chat messages arrive via loader's onNotificationPosted -> handleNotification()
+//   (response() misreads group chats on recent KakaoTalk versions).
+// - Admin 1:1 commands arrive via loader's response() -> onMessage().
 
-var VERSION = "1.2.0";
+var VERSION = "1.3.0";
 
 var ADMIN_ROOM = CTX.adminRoom;
 var DATA_PATH = CTX.dataPath;
+
 var DEDUPE_MS = 10 * 60 * 1000;   // Ignore the same post within 10 minutes (covers cross-posting)
 var HEARTBEAT_HOUR = 8;           // Daily "alive" message after 08:00 (phone local time)
 var MAX_PENDING = 50;
 var MAX_RECENT_ROOMS = 15;
+var RATE_WINDOW_MS = 60 * 1000;   // Loop guard: at most RATE_MAX sends per window
+var RATE_MAX = 15;
+
+// Android notification flags
+var FLAG_ONGOING_EVENT = 2;
+var FLAG_GROUP_SUMMARY = 512;
+
+// Extras that may hold the group room name, checked in order
+var ROOM_NAME_KEYS = [
+  "android.conversationTitle",
+  "android.hiddenConversationTitle",
+  "android.subText",
+  "android.summaryText"
+];
 
 // Command label -> data key
 var LISTS = { "작업": "jobs", "지역": "regions", "방": "rooms" };
 
 var state = loadData();
-var recent = {};        // dedupe cache: normalized message -> timestamp
-var pending = [];       // alerts that could not be sent yet (no admin session)
-var recentRooms = [];   // room names seen recently (newest first), for !최근방 / !방선택
-var debugMode = false;  // when on, every incoming room message is reported to admin
-var notifActive = false; // true once the raw notification hook has delivered a group message
+var recent = {};         // alert dedupe: normalized message -> timestamp
+var debugSeen = {};      // debug dedupe: room key + message -> timestamp
+var pending = [];        // messages waiting to be sent to admin
+var sentTimes = [];      // timestamps of recent admin sends (loop guard)
+var recentRooms = [];    // [{ key, label, sample }] newest first
+var debugMode = false;
+var analyzeOnce = false;
+var notifActive = false; // true once the notification hook delivers KakaoTalk messages
 var hbThread = null;
 
 // ---------- Storage ----------
 
 function defaultData() {
-  return { rooms: [], jobs: [], regions: [], lastHeartbeat: "" };
+  return { rooms: [], roomNames: {}, jobs: [], regions: [], lastHeartbeat: "" };
 }
 
 function loadData() {
@@ -73,14 +96,14 @@ function indexOfNorm(list, item) {
   return -1;
 }
 
-function isDuplicate(msg) {
+// Returns true if key was seen within windowMs; otherwise records it
+function seenRecently(cache, key, windowMs) {
   var now = Date.now();
-  for (var k in recent) {
-    if (now - recent[k] > DEDUPE_MS) delete recent[k];
+  for (var k in cache) {
+    if (now - cache[k] > windowMs) delete cache[k];
   }
-  var key = norm(msg);
-  if (recent[key]) return true;
-  recent[key] = now;
+  if (cache[key]) return true;
+  cache[key] = now;
   return false;
 }
 
@@ -89,10 +112,24 @@ function today() {
   return d.getFullYear() + "-" + (d.getMonth() + 1) + "-" + d.getDate();
 }
 
-function rememberRoom(room) {
-  var idx = recentRooms.indexOf(room);
-  if (idx !== -1) recentRooms.splice(idx, 1);
-  recentRooms.unshift(room);
+function shorten(s, max) {
+  s = String(s).replace(/\s+/g, " ");
+  return s.length > max ? s.substring(0, max) + "..." : s;
+}
+
+// Display name for a room key: user alias > resolved label > raw key
+function roomDisplay(key, label) {
+  return state.roomNames[key] || label || key;
+}
+
+function rememberRoom(key, label, sample) {
+  for (var i = 0; i < recentRooms.length; i++) {
+    if (recentRooms[i].key === key) {
+      recentRooms.splice(i, 1);
+      break;
+    }
+  }
+  recentRooms.unshift({ key: key, label: label, sample: sample });
   if (recentRooms.length > MAX_RECENT_ROOMS) recentRooms.pop();
 }
 
@@ -110,13 +147,27 @@ function splitItems(label, raw) {
 
 // ---------- Sending ----------
 
-// Api.replyRoom only works after the admin room has sent at least one message since the bot started
+function queuePending(text) {
+  pending.push(text);
+  if (pending.length > MAX_PENDING) pending.shift();
+}
+
+// Api.replyRoom needs the admin room to have sent a message since the bot started.
+// Rate limited so a notification feedback loop can never flood the admin chat.
 function sendAdmin(text) {
+  var now = Date.now();
+  while (sentTimes.length && now - sentTimes[0] > RATE_WINDOW_MS) sentTimes.shift();
+  if (sentTimes.length >= RATE_MAX) {
+    queuePending(text);
+    return false;
+  }
+
   var ok = false;
   try { ok = Api.replyRoom(ADMIN_ROOM, text); } catch (e) { ok = false; }
-  if (!ok) {
-    pending.push(text);
-    if (pending.length > MAX_PENDING) pending.shift();
+  if (ok) {
+    sentTimes.push(now);
+  } else {
+    queuePending(text);
   }
   return ok;
 }
@@ -129,50 +180,134 @@ function flushPending(replier) {
 
 // ---------- Room message matching ----------
 
-// isGroupChat is not trusted here; any non-admin room on the watch list is checked
-function handleRoom(room, msg, sender, isGroupChat) {
-  rememberRoom(room);
+function handleRoom(key, label, msg, sender) {
+  rememberRoom(key, label, sender + ": " + shorten(msg, 25));
 
-  var watched = indexOfNorm(state.rooms, room) !== -1;
-  var jobs = watched ? findHits(msg, state.jobs) : [];
-  var regions = watched ? findHits(msg, state.regions) : [];
+  var name = roomDisplay(key, label);
+  var watched = indexOfNorm(state.rooms, key) !== -1;
+  var jobs = findHits(msg, state.jobs);
+  var regions = findHits(msg, state.regions);
 
-  if (debugMode) {
+  if (debugMode && !seenRecently(debugSeen, key + "|" + norm(msg), DEDUPE_MS)) {
     sendAdmin(
-      "[디버그]\n방: " + room + "\n" +
-      "단체방 판정: " + isGroupChat + " / 감시 대상: " + (watched ? "예" : "아니오") + "\n" +
+      "[디버그]\n방: " + name + (name !== key ? " (" + key + ")" : "") + "\n" +
+      "감시 대상: " + (watched ? "예" : "아니오") + "\n" +
       "작업: " + (jobs.join(", ") || "-") + " / 지역: " + (regions.join(", ") || "-") + "\n" +
       "보낸이: " + sender
     );
   }
 
   if (!watched || !jobs.length || !regions.length) return;
-  if (isDuplicate(msg)) return;
+  if (seenRecently(recent, norm(msg), DEDUPE_MS)) return;
 
   sendAdmin(
-    "[매칭] " + room + "\n" +
+    "[매칭] " + name + "\n" +
     "작업: " + jobs.join(", ") + " / 지역: " + regions.join(", ") + "\n" +
     "보낸이: " + sender + "\n" +
     "원문: " + msg
   );
 }
 
+// ---------- Notification parsing ----------
+
+function extraText(extras, key) {
+  var v = extras.getCharSequence(key);
+  return v == null ? "" : String(v);
+}
+
+// Prefer the room name; fall back to KakaoTalk's internal chat id so rooms still work
+function resolveRoom(sbn, n, extras) {
+  for (var i = 0; i < ROOM_NAME_KEYS.length; i++) {
+    var v = extraText(extras, ROOM_NAME_KEYS[i]).trim();
+    if (v) return { key: v, label: v };
+  }
+
+  var id = "";
+  try {
+    var sid = n.getShortcutId();
+    if (sid != null) id = String(sid);
+  } catch (e) {}
+  if (!id && sbn.getTag() != null) id = String(sbn.getTag());
+  if (!id) id = String(sbn.getId());
+  return { key: "#" + id, label: "" };
+}
+
+// One-off dump of the full notification, used to locate the room name
+function dumpNotification(sbn, n, extras) {
+  var lines = ["[알림분석]"];
+  lines.push("tag: " + sbn.getTag());
+  lines.push("id: " + sbn.getId());
+  lines.push("groupKey: " + sbn.getGroupKey());
+  try { lines.push("shortcutId: " + n.getShortcutId()); } catch (e) {}
+  try { lines.push("channelId: " + n.getChannelId()); } catch (e) {}
+  lines.push("group: " + n.getGroup());
+
+  var it = extras.keySet().iterator();
+  while (it.hasNext()) {
+    var k = String(it.next());
+    var v;
+    try { v = extras.get(k); } catch (e) { v = "?"; }
+    lines.push(k + ": " + shorten(v, 80));
+  }
+  return lines.join("\n");
+}
+
+function handleNotification(sbn) {
+  if (String(sbn.getPackageName()) !== "com.kakao.talk") return;
+
+  var n = sbn.getNotification();
+  // Summary and ongoing notifications carry no message; they caused the v1.2.0 flood
+  if ((n.flags & FLAG_GROUP_SUMMARY) !== 0 || (n.flags & FLAG_ONGOING_EVENT) !== 0) return;
+
+  var extras = n.extras;
+  if (extras == null) return;
+
+  var title = extraText(extras, "android.title").trim();
+  var text = extraText(extras, "android.text");
+  var bigText = extraText(extras, "android.bigText");
+  if (bigText.length > text.length) text = bigText;   // full text for long posts
+  if (!title || !text.trim()) return;                 // empty or system notification
+
+  notifActive = true;
+
+  // 1:1 chats (including admin commands) are handled by response()
+  if (!extras.getBoolean("android.isGroupConversation", false)) return;
+
+  if (analyzeOnce) {
+    analyzeOnce = false;
+    sendAdmin(dumpNotification(sbn, n, extras));
+  }
+
+  var room = resolveRoom(sbn, n, extras);
+  handleRoom(room.key, room.label, text, title);
+}
+
 // ---------- Admin commands ----------
 
 function listText() {
-  return "[감시 방]\n" + (state.rooms.join("\n") || "(없음)") +
+  var rooms = [];
+  for (var i = 0; i < state.rooms.length; i++) {
+    var k = state.rooms[i];
+    var alias = state.roomNames[k];
+    rooms.push(alias ? alias + " (" + k + ")" : k);
+  }
+  return "[감시 방]\n" + (rooms.join("\n") || "(없음)") +
     "\n\n[작업]\n" + (state.jobs.join(", ") || "(없음)") +
     "\n\n[지역]\n" + (state.regions.join(", ") || "(없음)");
 }
 
 function recentRoomsText() {
-  if (!recentRooms.length) return "최근 메시지가 들어온 방이 없습니다.";
-  var lines = ["[최근 메시지가 들어온 방]"];
+  if (!recentRooms.length) return "최근 메시지가 들어온 단체방이 없습니다.";
+  var lines = ["[최근 메시지가 들어온 단체방]"];
   for (var i = 0; i < recentRooms.length; i++) {
-    var mark = indexOfNorm(state.rooms, recentRooms[i]) !== -1 ? " (등록됨)" : "";
-    lines.push((i + 1) + ". " + recentRooms[i] + mark);
+    var r = recentRooms[i];
+    var mark = indexOfNorm(state.rooms, r.key) !== -1 ? " (등록됨)" : "";
+    var name = state.roomNames[r.key] || r.label || "(이름 확인 불가) " + r.key;
+    lines.push((i + 1) + ". " + name + mark);
+    lines.push("   최근: " + r.sample);
   }
-  lines.push("\n등록: !방선택 번호");
+  lines.push("\n등록: !방선택 번호 별칭");
+  lines.push("예) !방선택 1 김포배관방");
   return lines.join("\n");
 }
 
@@ -182,12 +317,29 @@ function helpText() {
     "!작업삭제 누수\n" +
     "!지역추가 풍무동, 사우동\n" +
     "!지역삭제 풍무동\n" +
-    "!방추가 단체방이름 (여러 개는 줄바꿈으로 구분)\n" +
-    "!방삭제 단체방이름\n" +
-    "!최근방  최근 메시지가 들어온 방 목록\n" +
-    "!방선택 번호  최근방 목록에서 바로 등록\n" +
+    "!최근방  최근 메시지가 들어온 단체방\n" +
+    "!방선택 번호 별칭  최근방에서 등록\n" +
+    "!방추가 방이름 / !방삭제 방이름\n" +
     "!디버그 켜기 / !디버그 끄기\n" +
+    "!알림분석  다음 단체방 알림 원본 1회 보기\n" +
     "!목록  !상태  !업데이트  !도움말";
+}
+
+// Remove a room by key, alias, or resolved name
+function removeRoom(nameOrKey) {
+  var idx = indexOfNorm(state.rooms, nameOrKey);
+  if (idx === -1) {
+    for (var k in state.roomNames) {
+      if (norm(state.roomNames[k]) === norm(nameOrKey)) {
+        idx = indexOfNorm(state.rooms, k);
+        break;
+      }
+    }
+  }
+  if (idx === -1) return false;
+  delete state.roomNames[state.rooms[idx]];
+  state.rooms.splice(idx, 1);
+  return true;
 }
 
 function handleCommand(msg, replier) {
@@ -200,40 +352,47 @@ function handleCommand(msg, replier) {
     var items = splitItems(m[1], m[3]);
     var done = [];
     for (var i = 0; i < items.length; i++) {
-      var idx = indexOfNorm(state[key], items[i]);
-      if (m[2] === "추가" && idx === -1) {
-        state[key].push(items[i]);
-        done.push(items[i]);
-      } else if (m[2] === "삭제" && idx !== -1) {
-        state[key].splice(idx, 1);
-        done.push(items[i]);
+      if (m[2] === "추가") {
+        if (indexOfNorm(state[key], items[i]) === -1) {
+          state[key].push(items[i]);
+          done.push(items[i]);
+        }
+      } else if (key === "rooms") {
+        if (removeRoom(items[i])) done.push(items[i]);
+      } else {
+        var idx = indexOfNorm(state[key], items[i]);
+        if (idx !== -1) {
+          state[key].splice(idx, 1);
+          done.push(items[i]);
+        }
       }
     }
     saveData();
-    var sep = m[1] === "방" ? "\n" : ", ";
-    replier.reply(
-      m[1] + " " + m[2] + ": " + (done.join(sep) || "변경 없음") + "\n\n" +
-      "현재 " + m[1] + ":\n" + (state[key].join(sep) || "(없음)")
-    );
+    if (key === "rooms") {
+      replier.reply("방 " + m[2] + ": " + (done.join("\n") || "변경 없음") + "\n\n" + listText());
+    } else {
+      replier.reply(
+        m[1] + " " + m[2] + ": " + (done.join(", ") || "변경 없음") + "\n" +
+        "현재 " + m[1] + ": " + (state[key].join(", ") || "(없음)")
+      );
+    }
     return;
   }
 
-  // !방선택 <number from !최근방>
-  var s = text.match(/^!방선택\s+(\d+)$/);
+  // !방선택 <number> [alias]
+  var s = text.match(/^!방선택\s+(\d+)(?:\s+([\s\S]+))?$/);
   if (s) {
     var n = parseInt(s[1], 10) - 1;
     if (n < 0 || n >= recentRooms.length) {
       replier.reply("번호가 올바르지 않습니다. !최근방으로 목록을 먼저 확인하세요.");
       return;
     }
-    var room = recentRooms[n];
-    if (indexOfNorm(state.rooms, room) === -1) {
-      state.rooms.push(room);
-      saveData();
-      replier.reply("방 추가: " + room);
-    } else {
-      replier.reply("이미 등록된 방입니다: " + room);
-    }
+    var r = recentRooms[n];
+    var alias = s[2] ? s[2].trim() : "";
+    if (indexOfNorm(state.rooms, r.key) === -1) state.rooms.push(r.key);
+    if (alias) state.roomNames[r.key] = alias;
+    saveData();
+    replier.reply("방 등록: " + roomDisplay(r.key, r.label) + "\n\n" + listText());
     return;
   }
 
@@ -243,15 +402,19 @@ function handleCommand(msg, replier) {
     replier.reply(recentRoomsText());
   } else if (text === "!디버그 켜기") {
     debugMode = true;
-    replier.reply("디버그 켜짐: 들어오는 모든 방 메시지를 보고합니다. 테스트 후 꼭 끄세요.");
+    replier.reply("디버그 켜짐: 단체방 메시지마다 1회씩 보고합니다. 테스트 후 꼭 끄세요.");
   } else if (text === "!디버그 끄기") {
     debugMode = false;
     replier.reply("디버그 꺼짐");
+  } else if (text === "!알림분석") {
+    analyzeOnce = true;
+    replier.reply("다음 단체방 메시지 1건의 알림 원본을 보고합니다.");
   } else if (text === "!상태") {
     replier.reply(
       "[정상 동작 중] v" + VERSION + "\n" +
       "방 " + state.rooms.length + " / 작업 " + state.jobs.length +
       " / 지역 " + state.regions.length + "\n" +
+      "알림 수신: " + (notifActive ? "정상" : "대기 중") + "\n" +
       "미전송 알림: " + pending.length + " / 디버그: " + (debugMode ? "켜짐" : "꺼짐")
     );
   } else if (text === "!도움말") {
@@ -285,61 +448,19 @@ function startHeartbeat() {
 
 startHeartbeat();
 
-// ---------- Raw notification parsing ----------
-
-// Read a text extra safely; returns "" when missing
-function extraText(extras, key) {
-  var v = extras.getCharSequence(key);
-  return v == null ? "" : String(v);
-}
-
-// Group chat room name comes from conversationTitle (newer KakaoTalk) or subText (older)
-function handleNotification(sbn) {
-  if (String(sbn.getPackageName()) !== "com.kakao.talk") return;
-
-  var extras = sbn.getNotification().extras;
-  var title = extraText(extras, "android.title");
-  var text = extraText(extras, "android.text");
-  var sub = extraText(extras, "android.subText");
-  var conv = extraText(extras, "android.conversationTitle");
-  var summary = extraText(extras, "android.summaryText");
-  var isGroupConv = extras.getBoolean("android.isGroupConversation", false);
-
-  if (debugMode) {
-    sendAdmin(
-      "[알림원본]\n" +
-      "title: " + title + "\n" +
-      "text: " + text + "\n" +
-      "subText: " + sub + "\n" +
-      "conversationTitle: " + conv + "\n" +
-      "summaryText: " + summary + "\n" +
-      "isGroupConversation: " + isGroupConv
-    );
-  }
-
-  var room = conv || sub;
-  if (!room || !text) return;          // 1:1 chats are handled by response()
-  if (room === ADMIN_ROOM) return;
-
-  notifActive = true;
-  handleRoom(room, text, title, true);
-}
-
 // ---------- Module ----------
 
 return {
   version: VERSION,
 
   onMessage: function (room, msg, sender, isGroupChat, replier) {
-    Log.i("[" + room + "] group=" + isGroupChat + " sender=" + sender);
-
     if (room === ADMIN_ROOM) {
       flushPending(replier);
       handleCommand(msg, replier);
       return;
     }
-    // Group messages are handled by the notification hook once it is working
-    if (!notifActive) handleRoom(room, msg, sender, isGroupChat);
+    // Fallback only if the notification hook is not delivering messages
+    if (!notifActive && isGroupChat) handleRoom(room, room, msg, sender);
   },
 
   onNotification: function (sbn) {
