@@ -2,7 +2,7 @@
 // Hosted on GitHub and loaded by loader.js. Must end by returning a module object.
 // ES5 only (Rhino engine): no arrow functions, no template literals, no let/const.
 
-var VERSION = "1.1.0";
+var VERSION = "1.2.0";
 
 var ADMIN_ROOM = CTX.adminRoom;
 var DATA_PATH = CTX.dataPath;
@@ -19,6 +19,7 @@ var recent = {};        // dedupe cache: normalized message -> timestamp
 var pending = [];       // alerts that could not be sent yet (no admin session)
 var recentRooms = [];   // room names seen recently (newest first), for !최근방 / !방선택
 var debugMode = false;  // when on, every incoming room message is reported to admin
+var notifActive = false; // true once the raw notification hook has delivered a group message
 var hbThread = null;
 
 // ---------- Storage ----------
@@ -284,6 +285,46 @@ function startHeartbeat() {
 
 startHeartbeat();
 
+// ---------- Raw notification parsing ----------
+
+// Read a text extra safely; returns "" when missing
+function extraText(extras, key) {
+  var v = extras.getCharSequence(key);
+  return v == null ? "" : String(v);
+}
+
+// Group chat room name comes from conversationTitle (newer KakaoTalk) or subText (older)
+function handleNotification(sbn) {
+  if (String(sbn.getPackageName()) !== "com.kakao.talk") return;
+
+  var extras = sbn.getNotification().extras;
+  var title = extraText(extras, "android.title");
+  var text = extraText(extras, "android.text");
+  var sub = extraText(extras, "android.subText");
+  var conv = extraText(extras, "android.conversationTitle");
+  var summary = extraText(extras, "android.summaryText");
+  var isGroupConv = extras.getBoolean("android.isGroupConversation", false);
+
+  if (debugMode) {
+    sendAdmin(
+      "[알림원본]\n" +
+      "title: " + title + "\n" +
+      "text: " + text + "\n" +
+      "subText: " + sub + "\n" +
+      "conversationTitle: " + conv + "\n" +
+      "summaryText: " + summary + "\n" +
+      "isGroupConversation: " + isGroupConv
+    );
+  }
+
+  var room = conv || sub;
+  if (!room || !text) return;          // 1:1 chats are handled by response()
+  if (room === ADMIN_ROOM) return;
+
+  notifActive = true;
+  handleRoom(room, text, title, true);
+}
+
 // ---------- Module ----------
 
 return {
@@ -297,7 +338,12 @@ return {
       handleCommand(msg, replier);
       return;
     }
-    handleRoom(room, msg, sender, isGroupChat);
+    // Group messages are handled by the notification hook once it is working
+    if (!notifActive) handleRoom(room, msg, sender, isGroupChat);
+  },
+
+  onNotification: function (sbn) {
+    handleNotification(sbn);
   },
 
   stop: function () {
