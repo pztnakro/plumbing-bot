@@ -7,7 +7,7 @@
 //   (response() misreads group chats on recent KakaoTalk versions).
 // - Admin 1:1 commands arrive via loader's response() -> onMessage().
 
-var VERSION = "1.3.0";
+var VERSION = "1.3.2";
 
 var ADMIN_ROOM = CTX.adminRoom;
 var DATA_PATH = CTX.dataPath;
@@ -23,12 +23,11 @@ var RATE_MAX = 15;
 var FLAG_ONGOING_EVENT = 2;
 var FLAG_GROUP_SUMMARY = 512;
 
-// Extras that may hold the group room name, checked in order
+// Extras that may hold the group room name (display only, never used as the room key).
+// subText/summaryText are excluded: they can hold message counts and change per message.
 var ROOM_NAME_KEYS = [
   "android.conversationTitle",
-  "android.hiddenConversationTitle",
-  "android.subText",
-  "android.summaryText"
+  "android.hiddenConversationTitle"
 ];
 
 // Command label -> data key
@@ -184,7 +183,8 @@ function handleRoom(key, label, msg, sender) {
   rememberRoom(key, label, sender + ": " + shorten(msg, 25));
 
   var name = roomDisplay(key, label);
-  var watched = indexOfNorm(state.rooms, key) !== -1;
+  var watched = indexOfNorm(state.rooms, key) !== -1 ||
+    (label !== "" && indexOfNorm(state.rooms, label) !== -1);
   var jobs = findHits(msg, state.jobs);
   var regions = findHits(msg, state.regions);
 
@@ -215,21 +215,45 @@ function extraText(extras, key) {
   return v == null ? "" : String(v);
 }
 
-// Prefer the room name; fall back to KakaoTalk's internal chat id so rooms still work
+// Room key is always KakaoTalk's internal chat id, which is stable per room.
+// The room name (if KakaoTalk provides one) is only used as a display label.
 function resolveRoom(sbn, n, extras) {
-  for (var i = 0; i < ROOM_NAME_KEYS.length; i++) {
-    var v = extraText(extras, ROOM_NAME_KEYS[i]).trim();
-    if (v) return { key: v, label: v };
-  }
-
   var id = "";
   try {
     var sid = n.getShortcutId();
     if (sid != null) id = String(sid);
   } catch (e) {}
-  if (!id && sbn.getTag() != null) id = String(sbn.getTag());
+  if (!id && sbn.getTag() != null) {
+    // Tag format: <accountId>_<chatId>
+    var tag = String(sbn.getTag());
+    id = tag.indexOf("_") !== -1 ? tag.substring(tag.lastIndexOf("_") + 1) : tag;
+  }
   if (!id) id = String(sbn.getId());
-  return { key: "#" + id, label: "" };
+
+  var label = "";
+  for (var i = 0; i < ROOM_NAME_KEYS.length; i++) {
+    var v = extraText(extras, ROOM_NAME_KEYS[i]).trim();
+    if (v && v !== "null") { label = v; break; }
+  }
+  return { key: "#" + id, label: label };
+}
+
+// Convert user input to a room key. Accepts "#123", "123", a full !최근방 line,
+// or a name/alias shown in !최근방. Returns { key, known } or null.
+function resolveRoomInput(input) {
+  var t = String(input).replace("(이름 확인 불가)", "").replace("(등록됨)", "").trim();
+  var idMatch = t.match(/#?(\d{6,})/);
+  var key = idMatch ? "#" + idMatch[1] : "";
+
+  for (var i = 0; i < recentRooms.length; i++) {
+    var r = recentRooms[i];
+    if (key && r.key === key) return { key: key, known: true };
+    if (!key && (norm(r.label) === norm(t) || norm(state.roomNames[r.key] || "") === norm(t))) {
+      return { key: r.key, known: true };
+    }
+  }
+  if (key) return { key: key, known: false };
+  return null;
 }
 
 // One-off dump of the full notification, used to locate the room name
@@ -302,12 +326,12 @@ function recentRoomsText() {
   for (var i = 0; i < recentRooms.length; i++) {
     var r = recentRooms[i];
     var mark = indexOfNorm(state.rooms, r.key) !== -1 ? " (등록됨)" : "";
-    var name = state.roomNames[r.key] || r.label || "(이름 확인 불가) " + r.key;
-    lines.push((i + 1) + ". " + name + mark);
+    var name = state.roomNames[r.key] || r.label || "(이름 확인 불가)";
+    lines.push((i + 1) + ". " + name + " " + r.key + mark);
     lines.push("   최근: " + r.sample);
   }
-  lines.push("\n등록: !방선택 번호 별칭");
-  lines.push("예) !방선택 1 김포배관방");
+  lines.push("\n등록: !방추가 번호 (예: !방추가 1, 2)");
+  lines.push("이름 지정: !방추가 번호 이름 (예: !방추가 1 김포배관방)");
   return lines.join("\n");
 }
 
@@ -318,16 +342,56 @@ function helpText() {
     "!지역추가 풍무동, 사우동\n" +
     "!지역삭제 풍무동\n" +
     "!최근방  최근 메시지가 들어온 단체방\n" +
-    "!방선택 번호 별칭  최근방에서 등록\n" +
-    "!방추가 방이름 / !방삭제 방이름\n" +
+    "!방추가 1, 2  최근방 번호로 등록\n" +
+    "!방추가 1 이름  이름 지정 또는 변경\n" +
+    "!방추가 #방ID  ID로 등록\n" +
+    "!방삭제 별칭 또는 #방ID\n" +
+    "!방전체삭제\n" +
     "!디버그 켜기 / !디버그 끄기\n" +
     "!알림분석  다음 단체방 알림 원본 1회 보기\n" +
     "!목록  !상태  !업데이트  !도움말";
 }
 
+// Label KakaoTalk provided for a recently seen room ("" if none)
+function recentLabel(key) {
+  for (var i = 0; i < recentRooms.length; i++) {
+    if (recentRooms[i].key === key) return recentRooms[i].label || "";
+  }
+  return "";
+}
+
+// Register a room and set its name.
+// Name priority: custom name > existing name > KakaoTalk label > auto name from the chat id.
+function registerRoom(key, label, customName) {
+  var isNew = indexOfNorm(state.rooms, key) === -1;
+  if (isNew) state.rooms.push(key);
+
+  var oldName = state.roomNames[key] || "";
+  var name = customName || oldName || label || ("단체방" + key.slice(-4));
+  state.roomNames[key] = name;
+
+  if (isNew) return "추가: " + name + " (" + key + ")";
+  if (customName && customName !== oldName) return "이름 변경: " + oldName + " -> " + name;
+  return "이미 등록됨: " + name;
+}
+
+// Register by the number shown in !최근방
+function registerByNumber(num, customName) {
+  var idx = num - 1;
+  if (isNaN(idx) || idx < 0 || idx >= recentRooms.length) {
+    return "실패: " + num + "번 없음 (!최근방으로 번호를 다시 확인하세요)";
+  }
+  var r = recentRooms[idx];
+  return registerRoom(r.key, r.label, customName);
+}
+
 // Remove a room by key, alias, or resolved name
 function removeRoom(nameOrKey) {
   var idx = indexOfNorm(state.rooms, nameOrKey);
+  if (idx === -1) {
+    var idMatch = String(nameOrKey).match(/#?(\d{6,})/);
+    if (idMatch) idx = indexOfNorm(state.rooms, "#" + idMatch[1]);
+  }
   if (idx === -1) {
     for (var k in state.roomNames) {
       if (norm(state.roomNames[k]) === norm(nameOrKey)) {
@@ -344,6 +408,49 @@ function removeRoom(nameOrKey) {
 
 function handleCommand(msg, replier) {
   var text = msg.trim();
+
+  // !방추가 accepts:
+  //   "1" / "1, 2, 3"   -> numbers from !최근방 (name saved automatically)
+  //   "1 김포배관방"      -> number with a custom name (also renames a registered room)
+  //   "#487021986443063" -> chat id, one per line
+  var ra = text.match(/^!방추가\s+([\s\S]+)$/);
+  if (ra) {
+    var arg = ra[1].trim();
+    var out = [];
+
+    if (/^[\d\s,]+$/.test(arg) && !/\d{3,}/.test(arg)) {
+      var nums = arg.split(/[\s,]+/);
+      for (var a = 0; a < nums.length; a++) {
+        if (nums[a]) out.push(registerByNumber(parseInt(nums[a], 10), ""));
+      }
+    } else if (/^\d{1,2}\s+\S/.test(arg) && arg.indexOf("\n") === -1) {
+      var na = arg.match(/^(\d{1,2})\s+([\s\S]+)$/);
+      out.push(registerByNumber(parseInt(na[1], 10), na[2].trim()));
+    } else {
+      var lines = splitItems("방", arg);
+      for (var b = 0; b < lines.length; b++) {
+        var res = resolveRoomInput(lines[b]);
+        if (!res) {
+          out.push("실패: " + lines[b] + " (!최근방 번호나 #방ID로 입력하세요)");
+        } else {
+          out.push(registerRoom(res.key, recentLabel(res.key), "") +
+            (res.known ? "" : " (최근 메시지 없음, ID 확인 필요)"));
+        }
+      }
+    }
+    saveData();
+    replier.reply(out.join("\n") + "\n\n" + listText());
+    return;
+  }
+
+  if (text === "!방전체삭제") {
+    var cnt = state.rooms.length;
+    state.rooms = [];
+    state.roomNames = {};
+    saveData();
+    replier.reply("감시 방 " + cnt + "개 모두 삭제했습니다.\n작업/지역 키워드는 유지됩니다.");
+    return;
+  }
 
   // !<label>추가 / !<label>삭제 <items>
   var m = text.match(/^!(작업|지역|방)(추가|삭제)\s+([\s\S]+)$/);
@@ -379,20 +486,12 @@ function handleCommand(msg, replier) {
     return;
   }
 
-  // !방선택 <number> [alias]
+  // !방선택 <number> [name]: kept for compatibility, same as !방추가 <number> [name]
   var s = text.match(/^!방선택\s+(\d+)(?:\s+([\s\S]+))?$/);
   if (s) {
-    var n = parseInt(s[1], 10) - 1;
-    if (n < 0 || n >= recentRooms.length) {
-      replier.reply("번호가 올바르지 않습니다. !최근방으로 목록을 먼저 확인하세요.");
-      return;
-    }
-    var r = recentRooms[n];
-    var alias = s[2] ? s[2].trim() : "";
-    if (indexOfNorm(state.rooms, r.key) === -1) state.rooms.push(r.key);
-    if (alias) state.roomNames[r.key] = alias;
+    var msgOut = registerByNumber(parseInt(s[1], 10), s[2] ? s[2].trim() : "");
     saveData();
-    replier.reply("방 등록: " + roomDisplay(r.key, r.label) + "\n\n" + listText());
+    replier.reply(msgOut + "\n\n" + listText());
     return;
   }
 
