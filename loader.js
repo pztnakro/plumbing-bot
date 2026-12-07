@@ -1,14 +1,19 @@
 // loader.js - Thin loader for MessengerBot R (Legacy API)
-// This file stays on the bot phone and rarely changes.
+// This file stays on the phone and rarely changes.
 // It downloads main.js from GitHub, caches it locally, and runs it.
-// Sending "!업데이트" from the admin 1:1 chat reloads the latest main.js.
+// Sending "!업데이트" from the admin chat reloads the latest main.js.
 
 var CONFIG = {
-  // Exact name of the 1:1 chat room with the main account, as shown in the bot account's chat list
-  adminRoom: "민용규",
+  // "solo":  bot runs on the main phone; alerts are phone notifications,
+  //          commands are typed in MessengerBot R's debug room
+  // "relay": bot runs on a secondary phone; alerts go to the main account's 1:1 chat
+  mode: "solo",
+  // Relay mode only: exact name of the 1:1 chat room with the main account
+  adminRoom: "MAIN_ACCOUNT_NAME",
   // Raw URL of main.js on GitHub
-  mainUrl: "https://raw.githubusercontent.com/pztnakro/plumbing-bot/refs/heads/main/main.js",
-  // Local storage paths on the bot phone
+  // Must be the raw URL (raw.githubusercontent.com), not the github.com/.../blob/... page
+  mainUrl: "https://raw.githubusercontent.com/pztnakro/plumbing-bot/main/main.js",
+  // Local storage paths on the phone
   dataPath: "/sdcard/msgbot/plumbing/data.json",
   cachePath: "/sdcard/msgbot/plumbing/main.cache.js"
 };
@@ -70,14 +75,25 @@ function loadMain() {
   return "cache v" + cachedMod.version + " (remote failed: " + LOAD_NOTE + ")";
 }
 
-function response(room, msg, sender, isGroupChat, replier, imageDB, packageName) {
-  if (packageName !== "com.kakao.talk") return;
+// Who may send commands:
+// - solo:  MessengerBot R's debug room (anything not coming from KakaoTalk)
+// - relay: the main account's 1:1 chat in KakaoTalk
+function isAdminMessage(room, isGroupChat, packageName) {
+  if (CONFIG.mode === "solo") return packageName !== "com.kakao.talk";
+  return packageName === "com.kakao.talk" && !isGroupChat && room === CONFIG.adminRoom;
+}
 
+function response(room, msg, sender, isGroupChat, replier, imageDB, packageName) {
   room = String(room);
   msg = String(msg);
+  packageName = String(packageName);
+
+  var isAdmin = isAdminMessage(room, isGroupChat, packageName);
+  if (!isAdmin && packageName !== "com.kakao.talk") return;
+  if (isAdmin) Log.i("Admin command from room=" + room + " package=" + packageName);
 
   // Update command is handled here so it still works even if main.js is broken
-  if (!isGroupChat && room === CONFIG.adminRoom && msg.trim() === "!업데이트") {
+  if (isAdmin && msg.trim() === "!업데이트") {
     try {
       replier.reply("업데이트 완료: " + loadMain());
     } catch (e) {
@@ -91,7 +107,7 @@ function response(room, msg, sender, isGroupChat, replier, imageDB, packageName)
   }
 
   try {
-    MAIN.onMessage(room, msg, String(sender), isGroupChat, replier);
+    MAIN.onMessage(room, msg, String(sender), isGroupChat, replier, isAdmin);
   } catch (e) {
     Log.e("Runtime error: " + e);
   }
@@ -105,6 +121,13 @@ function onNotificationPosted(sbn, sm) {
     MAIN.onNotification(sbn);
   } catch (e) {
     Log.e("Notification error: " + e);
+  }
+}
+
+// Called by MessengerBot R before a recompile: stop the running module cleanly
+function onStartCompile() {
+  if (MAIN && typeof MAIN.stop === "function") {
+    try { MAIN.stop(); } catch (e) {}
   }
 }
 
