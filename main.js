@@ -7,7 +7,7 @@
 //   (response() misreads group chats on recent KakaoTalk versions).
 // - Admin 1:1 commands arrive via loader's response() -> onMessage().
 
-var VERSION = "1.3.2";
+var VERSION = "1.3.3";
 
 var ADMIN_ROOM = CTX.adminRoom;
 var DATA_PATH = CTX.dataPath;
@@ -18,6 +18,11 @@ var MAX_PENDING = 50;
 var MAX_RECENT_ROOMS = 15;
 var RATE_WINDOW_MS = 60 * 1000;   // Loop guard: at most RATE_MAX sends per window
 var RATE_MAX = 15;
+
+// Auto reply
+var REPLY_TEXT = "네";
+var REPLY_MAX_PER_HOUR = 3;
+var DEFAULT_RECRUIT = ["구함", "구합니다", "구해요", "구해봅니다", "하실분", "가능하신분", "급구"];
 
 // Android notification flags
 var FLAG_ONGOING_EVENT = 2;
@@ -31,7 +36,7 @@ var ROOM_NAME_KEYS = [
 ];
 
 // Command label -> data key
-var LISTS = { "작업": "jobs", "지역": "regions", "방": "rooms" };
+var LISTS = { "작업": "jobs", "지역": "regions", "방": "rooms", "구인": "recruit" };
 
 var state = loadData();
 var recent = {};         // alert dedupe: normalized message -> timestamp
@@ -40,6 +45,7 @@ var pending = [];        // messages waiting to be sent to admin
 var sentTimes = [];      // timestamps of recent admin sends (loop guard)
 var recentRooms = [];    // [{ key, label, sample }] newest first
 var debugMode = false;
+var replyTimes = [];     // timestamps of recent auto replies (hourly limit)
 var analyzeOnce = false;
 var notifActive = false; // true once the notification hook delivers KakaoTalk messages
 var hbThread = null;
@@ -47,7 +53,13 @@ var hbThread = null;
 // ---------- Storage ----------
 
 function defaultData() {
-  return { rooms: [], roomNames: {}, jobs: [], regions: [], lastHeartbeat: "" };
+  return {
+    rooms: [], roomNames: {}, jobs: [], regions: [],
+    recruit: DEFAULT_RECRUIT.slice(),
+    monitoring: true,   // master switch for alerts and auto replies
+    autoReply: false,   // off by default for safety
+    lastHeartbeat: ""
+  };
 }
 
 function loadData() {
@@ -179,7 +191,72 @@ function flushPending(replier) {
 
 // ---------- Room message matching ----------
 
-function handleRoom(key, label, msg, sender) {
+// ---------- Auto reply ----------
+
+function getContext() {
+  try { return Api.getContext(); } catch (e) {}
+  return App.getContext();
+}
+
+// Reply into the same chat through the notification's own reply action (RemoteInput).
+// Targets exactly the room the notification came from; no room name needed.
+function replyViaNotification(sbn, text) {
+  var n = sbn.getNotification();
+  var lists = [n.actions];
+  try {
+    lists.push(new android.app.Notification.WearableExtender(n).getActions().toArray());
+  } catch (e) {}
+
+  for (var l = 0; l < lists.length; l++) {
+    var actions = lists[l];
+    if (actions == null) continue;
+    for (var i = 0; i < actions.length; i++) {
+      var act = actions[i];
+      var inputs = act.getRemoteInputs();
+      if (inputs == null || inputs.length === 0) continue;
+
+      var intent = new android.content.Intent();
+      var bundle = new android.os.Bundle();
+      for (var j = 0; j < inputs.length; j++) {
+        bundle.putCharSequence(inputs[j].getResultKey(), text);
+      }
+      android.app.RemoteInput.addResultsToIntent(inputs, intent, bundle);
+      act.actionIntent.send(getContext(), 0, intent);
+      return true;
+    }
+  }
+  return false;
+}
+
+// Returns "" when replied, otherwise the reason it was skipped or failed
+function tryAutoReply(sbn, msg) {
+  if (!state.autoReply) return "off";
+  if (!sbn) return "no_notification";
+  if (state.recruit.length && !findHits(msg, state.recruit).length) return "no_recruit";
+
+  var now = Date.now();
+  while (replyTimes.length && now - replyTimes[0] > 60 * 60 * 1000) replyTimes.shift();
+  if (replyTimes.length >= REPLY_MAX_PER_HOUR) return "limit";
+
+  try {
+    if (!replyViaNotification(sbn, REPLY_TEXT)) return "no_action";
+  } catch (e) {
+    Log.e("Auto reply failed: " + e);
+    return "error";
+  }
+  replyTimes.push(now);
+  return "";
+}
+
+var SKIP_NOTE = {
+  "no_recruit": "구인 표현 없음, 자동답장 안 함",
+  "limit": "시간당 자동답장 한도(" + REPLY_MAX_PER_HOUR + "건) 초과",
+  "no_notification": "알림 정보 없음",
+  "no_action": "카톡 알림에 답장 기능 없음",
+  "error": "전송 오류"
+};
+
+function handleRoom(key, label, msg, sender, sbn) {
   rememberRoom(key, label, sender + ": " + shorten(msg, 25));
 
   var name = roomDisplay(key, label);
@@ -197,11 +274,24 @@ function handleRoom(key, label, msg, sender) {
     );
   }
 
+  if (!state.monitoring) return;
   if (!watched || !jobs.length || !regions.length) return;
   if (seenRecently(recent, norm(msg), DEDUPE_MS)) return;
 
+  var result = tryAutoReply(sbn, msg);
+  var header;
+  if (result === "") {
+    header = "[자동답장 완료] " + name + "\n(부계정이 \"" + REPLY_TEXT + "\" 전송)";
+  } else if (result === "off") {
+    header = "[매칭] " + name;
+  } else if (result === "no_action" || result === "error" || result === "no_notification") {
+    header = "[자동답장 실패] " + name + "\n(" + SKIP_NOTE[result] + ", 직접 답장해주세요)";
+  } else {
+    header = "[매칭] " + name + "\n(" + SKIP_NOTE[result] + ")";
+  }
+
   sendAdmin(
-    "[매칭] " + name + "\n" +
+    header + "\n" +
     "작업: " + jobs.join(", ") + " / 지역: " + regions.join(", ") + "\n" +
     "보낸이: " + sender + "\n" +
     "원문: " + msg
@@ -303,7 +393,7 @@ function handleNotification(sbn) {
   }
 
   var room = resolveRoom(sbn, n, extras);
-  handleRoom(room.key, room.label, text, title);
+  handleRoom(room.key, room.label, text, title, sbn);
 }
 
 // ---------- Admin commands ----------
@@ -317,7 +407,8 @@ function listText() {
   }
   return "[감시 방]\n" + (rooms.join("\n") || "(없음)") +
     "\n\n[작업]\n" + (state.jobs.join(", ") || "(없음)") +
-    "\n\n[지역]\n" + (state.regions.join(", ") || "(없음)");
+    "\n\n[지역]\n" + (state.regions.join(", ") || "(없음)") +
+    "\n\n[구인 표현] (자동답장 조건)\n" + (state.recruit.join(", ") || "(없음: 작업+지역만 맞으면 답장)");
 }
 
 function recentRoomsText() {
@@ -347,6 +438,10 @@ function helpText() {
     "!방추가 #방ID  ID로 등록\n" +
     "!방삭제 별칭 또는 #방ID\n" +
     "!방전체삭제\n" +
+    "!모니터링 켜기 / !모니터링 끄기\n" +
+    "!자동답장 켜기 / !자동답장 끄기\n" +
+    "!구인추가 구함, 하실분\n" +
+    "!구인삭제 구함\n" +
     "!디버그 켜기 / !디버그 끄기\n" +
     "!알림분석  다음 단체방 알림 원본 1회 보기\n" +
     "!목록  !상태  !업데이트  !도움말";
@@ -453,7 +548,7 @@ function handleCommand(msg, replier) {
   }
 
   // !<label>추가 / !<label>삭제 <items>
-  var m = text.match(/^!(작업|지역|방)(추가|삭제)\s+([\s\S]+)$/);
+  var m = text.match(/^!(작업|지역|방|구인)(추가|삭제)\s+([\s\S]+)$/);
   if (m) {
     var key = LISTS[m[1]];
     var items = splitItems(m[1], m[3]);
@@ -505,6 +600,19 @@ function handleCommand(msg, replier) {
   } else if (text === "!디버그 끄기") {
     debugMode = false;
     replier.reply("디버그 꺼짐");
+  } else if (text === "!모니터링 켜기" || text === "!모니터링 끄기") {
+    state.monitoring = text === "!모니터링 켜기";
+    saveData();
+    replier.reply(state.monitoring
+      ? "모니터링 켜짐: 매칭 알림을 보냅니다."
+      : "모니터링 꺼짐: 매칭 알림과 자동답장을 모두 멈춥니다.");
+  } else if (text === "!자동답장 켜기" || text === "!자동답장 끄기") {
+    state.autoReply = text === "!자동답장 켜기";
+    saveData();
+    replier.reply(state.autoReply
+      ? "자동답장 켜짐: 작업+지역+구인 표현이 맞으면 \"" + REPLY_TEXT + "\"라고 답장합니다. (시간당 최대 " +
+        REPLY_MAX_PER_HOUR + "건)" + (state.monitoring ? "" : "\n※ 모니터링이 꺼져 있어 동작하지 않습니다.")
+      : "자동답장 꺼짐: 매칭 알림만 보냅니다.");
   } else if (text === "!알림분석") {
     analyzeOnce = true;
     replier.reply("다음 단체방 메시지 1건의 알림 원본을 보고합니다.");
@@ -513,6 +621,9 @@ function handleCommand(msg, replier) {
       "[정상 동작 중] v" + VERSION + "\n" +
       "방 " + state.rooms.length + " / 작업 " + state.jobs.length +
       " / 지역 " + state.regions.length + "\n" +
+      "모니터링: " + (state.monitoring ? "켜짐" : "꺼짐") +
+      " / 자동답장: " + (state.autoReply ? "켜짐" : "꺼짐") +
+      " (최근 1시간 " + replyTimes.length + "/" + REPLY_MAX_PER_HOUR + "건)\n" +
       "알림 수신: " + (notifActive ? "정상" : "대기 중") + "\n" +
       "미전송 알림: " + pending.length + " / 디버그: " + (debugMode ? "켜짐" : "꺼짐")
     );
@@ -532,7 +643,8 @@ function startHeartbeat() {
           if (new Date().getHours() >= HEARTBEAT_HOUR && state.lastHeartbeat !== d) {
             state.lastHeartbeat = d;
             saveData();
-            sendAdmin("[정상 동작 중] v" + VERSION + " / 방 " + state.rooms.length +
+            sendAdmin("[정상 동작 중] v" + VERSION + " / 모니터링 " + (state.monitoring ? "켜짐" : "꺼짐") +
+              " / 자동답장 " + (state.autoReply ? "켜짐" : "꺼짐") + "\n방 " + state.rooms.length +
               ", 작업 " + state.jobs.length + ", 지역 " + state.regions.length);
           }
           java.lang.Thread.sleep(60 * 1000);
