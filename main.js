@@ -7,7 +7,7 @@
 //   (response() misreads group chats on recent KakaoTalk versions).
 // - Admin 1:1 commands arrive via loader's response() -> onMessage().
 
-var VERSION = "2.0.1";
+var VERSION = "2.0.2";
 
 // Mode (set in loader CONFIG):
 // - "relay": bot runs on a secondary phone/account and reports to the main account's 1:1 chat
@@ -48,7 +48,7 @@ var ROOM_NAME_KEYS = [
 var LISTS = { "작업": "jobs", "지역": "regions", "방": "rooms", "구인": "recruit" };
 
 var state = loadData();
-var recent = {};         // alert dedupe: normalized message -> timestamp
+var recent = {};         // cross-room dedupe: normalized message -> { t, room, replied }
 var debugSeen = {};      // debug dedupe: room key + message -> timestamp
 var pending = [];        // messages waiting to be sent to admin
 var sentTimes = [];      // timestamps of recent admin sends (loop guard)
@@ -326,6 +326,21 @@ var SKIP_NOTE = {
   "error": "전송 오류"
 };
 
+// ---------- Cross-room duplicate detection ----------
+
+// Returns { room, replied } for a matching post seen within DEDUPE_MS, else null
+function findDuplicate(msg) {
+  var now = Date.now();
+  for (var k in recent) {
+    if (now - recent[k].t > DEDUPE_MS) delete recent[k];
+  }
+  return recent[norm(msg)] || null;
+}
+
+function rememberPost(msg, roomName, replied) {
+  recent[norm(msg)] = { t: Date.now(), room: roomName, replied: replied };
+}
+
 function handleRoom(key, label, msg, sender, sbn, msgTime) {
   rememberRoom(key, label, sender + ": " + shorten(msg, 25));
 
@@ -346,9 +361,25 @@ function handleRoom(key, label, msg, sender, sbn, msgTime) {
 
   if (!state.monitoring) return;
   if (!watched || !jobs.length || !regions.length) return;
-  if (seenRecently(recent, norm(msg), DEDUPE_MS)) return;
+
+  // Same post in another room (or reposted) within DEDUPE_MS: never reply again.
+  // Keyed by text only, because the same person often uses a different
+  // nickname in each open chat room.
+  var first = findDuplicate(msg);
+  if (first) {
+    sendAdmin(
+      "[중복 글] " + name + "\n" +
+      "(" + first.room + "에 먼저 올라온 같은 글, 답장 안 함" +
+      (first.replied ? " / 먼저 올라온 방에는 답장함" : "") + ")\n" +
+      "보낸이: " + sender + "\n" +
+      "원문: " + msg,
+      sbn, false
+    );
+    return;
+  }
 
   var result = tryAutoReply(sbn, msg, msgTime);
+  rememberPost(msg, name, result === "");
   var header;
   if (result === "") {
     header = "[자동답장 완료] " + name + "\n(" + (SOLO ? "내 계정으로" : "부계정이") +
