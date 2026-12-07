@@ -7,7 +7,14 @@
 //   (response() misreads group chats on recent KakaoTalk versions).
 // - Admin 1:1 commands arrive via loader's response() -> onMessage().
 
-var VERSION = "1.3.3";
+var VERSION = "2.0.1";
+
+// Mode (set in loader CONFIG):
+// - "relay": bot runs on a secondary phone/account and reports to the main account's 1:1 chat
+// - "solo":  bot runs on the main phone itself; alerts are phone notifications,
+//            commands are typed in MessengerBot R's debug room
+var MODE = CTX.mode === "solo" ? "solo" : "relay";
+var SOLO = MODE === "solo";
 
 var ADMIN_ROOM = CTX.adminRoom;
 var DATA_PATH = CTX.dataPath;
@@ -22,6 +29,8 @@ var RATE_MAX = 15;
 // Auto reply
 var REPLY_TEXT = "네";
 var REPLY_MAX_PER_HOUR = 3;
+var REPLY_MAX_AGE_MS = 3 * 60 * 1000;   // only auto reply to posts newer than 3 minutes
+var SEEN_MS = 60 * 60 * 1000;           // per-message processing memory
 var DEFAULT_RECRUIT = ["구함", "구합니다", "구해요", "구해봅니다", "하실분", "가능하신분", "급구"];
 
 // Android notification flags
@@ -46,6 +55,7 @@ var sentTimes = [];      // timestamps of recent admin sends (loop guard)
 var recentRooms = [];    // [{ key, label, sample }] newest first
 var debugMode = false;
 var replyTimes = [];     // timestamps of recent auto replies (hourly limit)
+var seenMsgs = {};       // room|time|text -> timestamp, so repeated updates are not reprocessed
 var analyzeOnce = false;
 var notifActive = false; // true once the notification hook delivers KakaoTalk messages
 var hbThread = null;
@@ -163,9 +173,62 @@ function queuePending(text) {
   if (pending.length > MAX_PENDING) pending.shift();
 }
 
+// ---------- Phone notifications (solo mode) ----------
+
+var CH_ALERT = "plumbing_alert";    // match alerts: sound + vibration
+var CH_STATUS = "plumbing_status";  // status/debug messages: silent
+var localNotifId = 1000;
+
+function ensureChannels(nm) {
+  if (android.os.Build.VERSION.SDK_INT < 26) return;
+  var NM = android.app.NotificationManager;
+  var a = new android.app.NotificationChannel(CH_ALERT, "작업 매칭 알림", NM.IMPORTANCE_HIGH);
+  a.enableVibration(true);
+  nm.createNotificationChannel(a);
+  nm.createNotificationChannel(new android.app.NotificationChannel(CH_STATUS, "봇 상태 알림", NM.IMPORTANCE_LOW));
+}
+
+// Fallback tap action: open KakaoTalk itself
+function kakaoLaunchIntent(ctx) {
+  var i = ctx.getPackageManager().getLaunchIntentForPackage("com.kakao.talk");
+  if (i == null) return null;
+  return android.app.PendingIntent.getActivity(ctx, 0, i, 67108864); // FLAG_IMMUTABLE
+}
+
+// Post a notification on this phone. Tapping it opens the chat room when the original
+// KakaoTalk notification is given (its own "open chat" intent is reused).
+function postLocal(text, sbn, alert) {
+  var ctx = getContext();
+  var nm = ctx.getSystemService(android.content.Context.NOTIFICATION_SERVICE);
+  ensureChannels(nm);
+
+  var nl = text.indexOf("\n");
+  var title = nl === -1 ? text : text.substring(0, nl);
+  var body = nl === -1 ? "" : text.substring(nl + 1);
+
+  var b = android.os.Build.VERSION.SDK_INT >= 26
+    ? new android.app.Notification.Builder(ctx, alert ? CH_ALERT : CH_STATUS)
+    : new android.app.Notification.Builder(ctx);
+  b.setSmallIcon(android.R.drawable.ic_dialog_info)
+    .setContentTitle(title)
+    .setContentText(body)
+    .setStyle(new android.app.Notification.BigTextStyle().bigText(body))
+    .setAutoCancel(true);
+
+  var tap = null;
+  if (sbn) { try { tap = sbn.getNotification().contentIntent; } catch (e) {} }
+  if (tap == null) { try { tap = kakaoLaunchIntent(ctx); } catch (e) {} }
+  if (tap != null) b.setContentIntent(tap);
+
+  nm.notify(localNotifId++, b.build());
+  if (localNotifId > 1999) localNotifId = 1000;
+  return true;
+}
+
+// Relay: send to the main account's 1:1 chat. Solo: show a phone notification.
 // Api.replyRoom needs the admin room to have sent a message since the bot started.
-// Rate limited so a notification feedback loop can never flood the admin chat.
-function sendAdmin(text) {
+// Rate limited so a notification feedback loop can never flood.
+function sendAdmin(text, sbn, alert) {
   var now = Date.now();
   while (sentTimes.length && now - sentTimes[0] > RATE_WINDOW_MS) sentTimes.shift();
   if (sentTimes.length >= RATE_MAX) {
@@ -174,7 +237,11 @@ function sendAdmin(text) {
   }
 
   var ok = false;
-  try { ok = Api.replyRoom(ADMIN_ROOM, text); } catch (e) { ok = false; }
+  if (SOLO) {
+    try { ok = postLocal(text, sbn, alert === true); } catch (e) { Log.e("Notify failed: " + e); ok = false; }
+  } else {
+    try { ok = Api.replyRoom(ADMIN_ROOM, text); } catch (e) { ok = false; }
+  }
   if (ok) {
     sentTimes.push(now);
   } else {
@@ -229,10 +296,12 @@ function replyViaNotification(sbn, text) {
 }
 
 // Returns "" when replied, otherwise the reason it was skipped or failed
-function tryAutoReply(sbn, msg) {
+function tryAutoReply(sbn, msg, msgTime) {
   if (!state.autoReply) return "off";
   if (!sbn) return "no_notification";
   if (state.recruit.length && !findHits(msg, state.recruit).length) return "no_recruit";
+  // Never answer old posts (e.g. unread messages found right after the bot starts)
+  if (msgTime && Date.now() - msgTime > REPLY_MAX_AGE_MS) return "too_old";
 
   var now = Date.now();
   while (replyTimes.length && now - replyTimes[0] > 60 * 60 * 1000) replyTimes.shift();
@@ -251,12 +320,13 @@ function tryAutoReply(sbn, msg) {
 var SKIP_NOTE = {
   "no_recruit": "구인 표현 없음, 자동답장 안 함",
   "limit": "시간당 자동답장 한도(" + REPLY_MAX_PER_HOUR + "건) 초과",
+  "too_old": "올라온 지 오래된 글이라 자동답장 안 함",
   "no_notification": "알림 정보 없음",
   "no_action": "카톡 알림에 답장 기능 없음",
   "error": "전송 오류"
 };
 
-function handleRoom(key, label, msg, sender, sbn) {
+function handleRoom(key, label, msg, sender, sbn, msgTime) {
   rememberRoom(key, label, sender + ": " + shorten(msg, 25));
 
   var name = roomDisplay(key, label);
@@ -278,10 +348,11 @@ function handleRoom(key, label, msg, sender, sbn) {
   if (!watched || !jobs.length || !regions.length) return;
   if (seenRecently(recent, norm(msg), DEDUPE_MS)) return;
 
-  var result = tryAutoReply(sbn, msg);
+  var result = tryAutoReply(sbn, msg, msgTime);
   var header;
   if (result === "") {
-    header = "[자동답장 완료] " + name + "\n(부계정이 \"" + REPLY_TEXT + "\" 전송)";
+    header = "[자동답장 완료] " + name + "\n(" + (SOLO ? "내 계정으로" : "부계정이") +
+      " \"" + REPLY_TEXT + "\" 전송)";
   } else if (result === "off") {
     header = "[매칭] " + name;
   } else if (result === "no_action" || result === "error" || result === "no_notification") {
@@ -294,7 +365,8 @@ function handleRoom(key, label, msg, sender, sbn) {
     header + "\n" +
     "작업: " + jobs.join(", ") + " / 지역: " + regions.join(", ") + "\n" +
     "보낸이: " + sender + "\n" +
-    "원문: " + msg
+    "원문: " + msg,
+    sbn, true
   );
 }
 
@@ -366,6 +438,40 @@ function dumpNotification(sbn, n, extras) {
   return lines.join("\n");
 }
 
+// Read every message held in a MessagingStyle notification.
+// Busy rooms can bundle several new messages into one notification update,
+// so reading only android.text would miss all but the last one.
+// Returns [{ text, sender, time }]; self messages (no sender) are skipped.
+function readMessages(extras, fallbackText, fallbackSender) {
+  var out = [];
+  var arr = null;
+  try { arr = extras.getParcelableArray("android.messages"); } catch (e) {}
+  if (arr != null) {
+    for (var i = 0; i < arr.length; i++) {
+      var b = arr[i];
+      if (b == null) continue;
+      var t = b.getCharSequence("text");
+      if (t == null) continue;
+      var s = "";
+      var sv = b.getCharSequence("sender");
+      if (sv != null) {
+        s = String(sv);
+      } else {
+        try {
+          var p = b.getParcelable("sender_person");
+          if (p != null && p.getName() != null) s = String(p.getName());
+        } catch (e) {}
+      }
+      if (!s) continue;   // message sent by this account (e.g. our own "네")
+      out.push({ text: String(t), sender: s, time: Number(b.getLong("time")) || 0 });
+    }
+  }
+  if (!out.length && fallbackText) {
+    out.push({ text: fallbackText, sender: fallbackSender, time: 0 });
+  }
+  return out;
+}
+
 function handleNotification(sbn) {
   if (String(sbn.getPackageName()) !== "com.kakao.talk") return;
 
@@ -393,7 +499,16 @@ function handleNotification(sbn) {
   }
 
   var room = resolveRoom(sbn, n, extras);
-  handleRoom(room.key, room.label, text, title, sbn);
+  var msgs = readMessages(extras, text, title);
+  for (var i = 0; i < msgs.length; i++) {
+    var m = msgs[i];
+    // Skip messages older than the memory window; otherwise a quiet room's old
+    // message could be alerted again after its seen record expires
+    if (m.time && Date.now() - m.time > SEEN_MS) continue;
+    // Each message is processed once, even though updates repeat earlier messages
+    if (seenRecently(seenMsgs, room.key + "|" + m.time + "|" + norm(m.text), SEEN_MS)) continue;
+    handleRoom(room.key, room.label, m.text, m.sender, sbn, m.time);
+  }
 }
 
 // ---------- Admin commands ----------
@@ -634,11 +749,21 @@ function handleCommand(msg, replier) {
 
 // ---------- Daily heartbeat ----------
 
+// Only the newest loaded instance may run the heartbeat. A recompile can leave an old
+// thread alive with stale data; without this check it could overwrite newer settings.
+var GEN_KEY = "plumbingBot.generation";
+var GEN = String(Date.now()) + "-" + Math.random();
+java.lang.System.setProperty(GEN_KEY, GEN);
+
+function isCurrentInstance() {
+  return String(java.lang.System.getProperty(GEN_KEY)) === GEN;
+}
+
 function startHeartbeat() {
   hbThread = new java.lang.Thread(new java.lang.Runnable({
     run: function () {
       try {
-        while (!java.lang.Thread.currentThread().isInterrupted()) {
+        while (!java.lang.Thread.currentThread().isInterrupted() && isCurrentInstance()) {
           var d = today();
           if (new Date().getHours() >= HEARTBEAT_HOUR && state.lastHeartbeat !== d) {
             state.lastHeartbeat = d;
@@ -664,8 +789,9 @@ startHeartbeat();
 return {
   version: VERSION,
 
-  onMessage: function (room, msg, sender, isGroupChat, replier) {
-    if (room === ADMIN_ROOM) {
+  // isAdmin is passed by the loader in solo mode (debug room). Relay mode uses ADMIN_ROOM.
+  onMessage: function (room, msg, sender, isGroupChat, replier, isAdmin) {
+    if (SOLO ? isAdmin === true : room === ADMIN_ROOM) {
       flushPending(replier);
       handleCommand(msg, replier);
       return;
