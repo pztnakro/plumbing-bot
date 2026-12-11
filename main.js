@@ -7,7 +7,7 @@
 //   (response() misreads group chats on recent KakaoTalk versions).
 // - Admin 1:1 commands arrive via loader's response() -> onMessage().
 
-var VERSION = "2.0.3";
+var VERSION = "2.0.5";
 
 // Mode (set in loader CONFIG):
 // - "relay": bot runs on a secondary phone/account and reports to the main account's 1:1 chat
@@ -301,12 +301,32 @@ function replyViaNotification(sbn, text) {
 }
 
 // Returns "" when replied, otherwise the reason it was skipped or failed
-function tryAutoReply(sbn, msg, msgTime) {
+// Time limit phrases such as "30분", "1시간", "한시간", "5분 안에".
+// Single-digit "N분" alone is not treated as time, since "2분 구합니다" usually means 2 people.
+var TIME_PATTERNS = [
+  /\d+\s*시간/,
+  /(한|두|세|네|반)\s*시간/,
+  /\d{2,}\s*분/,
+  /\d\s*분\s*(안|내|이내|거리|뒤|후)/,
+  /(십|이십|삼십|사십|오십)\s*분/
+];
+
+function hasTimeLimit(msg) {
+  var t = String(msg);
+  for (var i = 0; i < TIME_PATTERNS.length; i++) {
+    if (TIME_PATTERNS[i].test(t)) return true;
+  }
+  return false;
+}
+
+function tryAutoReply(sbn, msg, msgTime, isWide) {
   if (!state.autoReply) return "off";
   if (!sbn) return "no_notification";
   if (state.recruit.length && !findHits(msg, state.recruit).length) return "no_recruit";
   // Never answer old posts (e.g. unread messages found right after the bot starts)
   if (msgTime && Date.now() - msgTime > REPLY_MAX_AGE_MS) return "too_old";
+  // Posts with a time limit (e.g. "30분 안에") are left to the user for both normal and wide jobs
+  if (hasTimeLimit(msg)) return "time_limit";
 
   var now = Date.now();
   while (replyTimes.length && now - replyTimes[0] > 60 * 60 * 1000) replyTimes.shift();
@@ -326,6 +346,7 @@ var SKIP_NOTE = {
   "no_recruit": "구인 표현 없음, 자동답장 안 함",
   "limit": "시간당 자동답장 한도(" + REPLY_MAX_PER_HOUR + "건) 초과",
   "too_old": "올라온 지 오래된 글이라 자동답장 안 함",
+  "time_limit": "시간 조건이 있어 자동답장 안 함",
   "no_notification": "알림 정보 없음",
   "no_action": "카톡 알림에 답장 기능 없음",
   "error": "전송 오류"
@@ -422,7 +443,7 @@ function handleRoom(key, label, msg, sender, sbn, msgTime) {
     return;
   }
 
-  var result = tryAutoReply(sbn, msg, msgTime);
+  var result = tryAutoReply(sbn, msg, msgTime, mt.wide);
   rememberPost(msg, name, result === "");
   var header;
   if (result === "") {
