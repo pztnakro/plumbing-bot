@@ -7,7 +7,7 @@
 //   (response() misreads group chats on recent KakaoTalk versions).
 // - Admin 1:1 commands arrive via loader's response() -> onMessage().
 
-var VERSION = "2.0.2";
+var VERSION = "2.0.3";
 
 // Mode (set in loader CONFIG):
 // - "relay": bot runs on a secondary phone/account and reports to the main account's 1:1 chat
@@ -45,7 +45,10 @@ var ROOM_NAME_KEYS = [
 ];
 
 // Command label -> data key
-var LISTS = { "작업": "jobs", "지역": "regions", "방": "rooms", "구인": "recruit" };
+var LISTS = {
+  "작업": "jobs", "지역": "regions", "방": "rooms", "구인": "recruit",
+  "광역작업": "wideJobs", "광역지역": "wideRegions"
+};
 
 var state = loadData();
 var recent = {};         // cross-room dedupe: normalized message -> { t, room, replied }
@@ -65,6 +68,8 @@ var hbThread = null;
 function defaultData() {
   return {
     rooms: [], roomNames: {}, jobs: [], regions: [],
+    wideJobs: [],       // jobs that also match wideRegions
+    wideRegions: [],    // extra regions used only for wideJobs
     recruit: DEFAULT_RECRUIT.slice(),
     monitoring: true,   // master switch for alerts and auto replies
     autoReply: false,   // off by default for safety
@@ -341,26 +346,65 @@ function rememberPost(msg, roomName, replied) {
   recent[norm(msg)] = { t: Date.now(), room: roomName, replied: replied };
 }
 
+// ---------- Matching rules ----------
+
+// Merge two keyword hit lists without duplicates
+function mergeHits(a, b) {
+  var out = a.slice();
+  for (var i = 0; i < b.length; i++) {
+    if (indexOfNorm(out, b[i]) === -1) out.push(b[i]);
+  }
+  return out;
+}
+
+// Normal jobs match base regions only.
+// Wide jobs match base regions plus wide regions.
+// Returns { matched, wide, jobs, regions }; wide is true when only the wide rule matched.
+function matchPost(msg) {
+  var jobs = findHits(msg, state.jobs);
+  var regions = findHits(msg, state.regions);
+  var wideJobs = findHits(msg, state.wideJobs);
+  var wideRegions = findHits(msg, state.wideRegions);
+
+  var normal = jobs.length > 0 && regions.length > 0;
+  var wide = wideJobs.length > 0 && (regions.length > 0 || wideRegions.length > 0);
+
+  if (normal) {
+    return { matched: true, wide: false, jobs: mergeHits(jobs, wideJobs), regions: regions };
+  }
+  if (wide) {
+    return { matched: true, wide: true, jobs: wideJobs, regions: mergeHits(regions, wideRegions) };
+  }
+  return {
+    matched: false, wide: false,
+    jobs: mergeHits(jobs, wideJobs),
+    regions: mergeHits(regions, wideRegions)
+  };
+}
+
 function handleRoom(key, label, msg, sender, sbn, msgTime) {
   rememberRoom(key, label, sender + ": " + shorten(msg, 25));
 
   var name = roomDisplay(key, label);
   var watched = indexOfNorm(state.rooms, key) !== -1 ||
     (label !== "" && indexOfNorm(state.rooms, label) !== -1);
-  var jobs = findHits(msg, state.jobs);
-  var regions = findHits(msg, state.regions);
+  var mt = matchPost(msg);
+  var jobs = mt.jobs;
+  var regions = mt.regions;
 
   if (debugMode && !seenRecently(debugSeen, key + "|" + norm(msg), DEDUPE_MS)) {
     sendAdmin(
       "[디버그]\n방: " + name + (name !== key ? " (" + key + ")" : "") + "\n" +
       "감시 대상: " + (watched ? "예" : "아니오") + "\n" +
       "작업: " + (jobs.join(", ") || "-") + " / 지역: " + (regions.join(", ") || "-") + "\n" +
+      "매칭: " + (mt.matched ? (mt.wide ? "예 (광역)" : "예") : "아니오") + "\n" +
       "보낸이: " + sender
     );
   }
 
   if (!state.monitoring) return;
-  if (!watched || !jobs.length || !regions.length) return;
+  if (!watched || !mt.matched) return;
+  if (mt.wide) name += " (광역)";
 
   // Same post in another room (or reposted) within DEDUPE_MS: never reply again.
   // Keyed by text only, because the same person often uses a different
@@ -554,6 +598,8 @@ function listText() {
   return "[감시 방]\n" + (rooms.join("\n") || "(없음)") +
     "\n\n[작업]\n" + (state.jobs.join(", ") || "(없음)") +
     "\n\n[지역]\n" + (state.regions.join(", ") || "(없음)") +
+    "\n\n[광역 작업] (기본 지역 + 광역 지역에서 매칭)\n" + (state.wideJobs.join(", ") || "(없음)") +
+    "\n\n[광역 지역] (광역 작업에만 적용)\n" + (state.wideRegions.join(", ") || "(없음)") +
     "\n\n[구인 표현] (자동답장 조건)\n" + (state.recruit.join(", ") || "(없음: 작업+지역만 맞으면 답장)");
 }
 
@@ -588,6 +634,10 @@ function helpText() {
     "!자동답장 켜기 / !자동답장 끄기\n" +
     "!구인추가 구함, 하실분\n" +
     "!구인삭제 구함\n" +
+    "!광역작업추가 보일러  넓은 지역까지 받을 작업\n" +
+    "!광역작업삭제 보일러\n" +
+    "!광역지역추가 인천, 서울  광역 작업에만 쓰는 지역\n" +
+    "!광역지역삭제 인천\n" +
     "!디버그 켜기 / !디버그 끄기\n" +
     "!알림분석  다음 단체방 알림 원본 1회 보기\n" +
     "!목록  !상태  !업데이트  !도움말";
@@ -694,7 +744,7 @@ function handleCommand(msg, replier) {
   }
 
   // !<label>추가 / !<label>삭제 <items>
-  var m = text.match(/^!(작업|지역|방|구인)(추가|삭제)\s+([\s\S]+)$/);
+  var m = text.match(/^!(광역작업|광역지역|작업|지역|방|구인)(추가|삭제)\s+([\s\S]+)$/);
   if (m) {
     var key = LISTS[m[1]];
     var items = splitItems(m[1], m[3]);
